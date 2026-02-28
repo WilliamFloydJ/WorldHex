@@ -21,6 +21,8 @@ public class GameMode : MonoBehaviour
     public GameObject WaterTerrain;
     public GameObject MountainTerrain;
     public GameObject DesertTerrain;
+    public GameObject MainCamera;
+    public GameObject LocalCamera;
 
     // Tectonic movement settings
     public int movementSteps = 10;
@@ -28,8 +30,13 @@ public class GameMode : MonoBehaviour
     public float hardnessSimilarityThreshold = 0.15f;
     private List<float> continentHardness = new List<float>();
     private List<int> continentDirection = new List<int>();
-    private int currentTectonicStep = 0;
-    private bool tectonicsInitialized = false;
+
+    // Biome generation settings
+    [Range(0f, 1f)]
+    public float edgeMountainChance = 0.15f;  // Chance for edge hexes to become mountains
+    [Range(0f, 1f)]
+    public float desertChance = 0.3f;         // Chance for inland hexes to become deserts
+    public int minDistanceFromWaterForDesert = 2;  // Minimum hex distance from water to form desert
 
     // Start is called once before the first execution of Update after the MonoBehaviour is created
     void Start()
@@ -37,6 +44,7 @@ public class GameMode : MonoBehaviour
         SpawnMap();
         GenerateTerrain();
         SimulateTectonics();
+        GenerateBiomes();
     }
 
     void SpawnMap()
@@ -197,6 +205,147 @@ public class GameMode : MonoBehaviour
         newHexArray.Add(newHex);
     }
 
+    void GenerateBiomes()
+    {
+        // First pass: Generate mountains on continent edges
+        GenerateEdgeMountains();
+
+        // Second pass: Generate deserts away from water
+        GenerateDeserts();
+    }
+
+    void GenerateEdgeMountains()
+    {
+        List<(Vector2Int pos, int continent)> mountainCandidates = new List<(Vector2Int, int)>();
+
+        // Find all grass hexes on continent edges (adjacent to water)
+        for (int x = 0; x < gridX; x++)
+        {
+            for (int y = 0; y < gridY; y++)
+            {
+                GameObject hexObj = gridArray[x][y];
+                Hex hexComp = hexObj.GetComponent<Hex>();
+
+                if (hexComp.terrainType == "Grass")
+                {
+                    List<GameObject> surroundings = GetSurroundings(hexObj);
+                    bool hasWaterNeighbor = surroundings.Any(h => h.GetComponent<Hex>().terrainType == "Water");
+
+                    if (hasWaterNeighbor && Random.Range(0f, 1f) < edgeMountainChance)
+                    {
+                        mountainCandidates.Add((new Vector2Int(x, y), hexComp.continent));
+                    }
+                }
+            }
+        }
+
+        // Convert candidates to mountains
+        foreach (var candidate in mountainCandidates)
+        {
+            GameObject hexObj = gridArray[candidate.pos.x][candidate.pos.y];
+            Hex hexComp = hexObj.GetComponent<Hex>();
+
+            GameObject newHex = hexComp.ChangeTerrain(MountainTerrain, candidate.continent, -1);
+            newHex.GetComponent<Hex>().elevation = 1;
+            gridArray[candidate.pos.x][candidate.pos.y] = newHex;
+
+            // Update continent array
+            if (candidate.continent >= 0 && candidate.continent < continentArray.Count)
+            {
+                continentArray[candidate.continent].Remove(hexObj);
+            }
+        }
+    }
+
+    void GenerateDeserts()
+    {
+        // Calculate distance from water for each hex
+        Dictionary<Vector2Int, int> distanceFromWater = new Dictionary<Vector2Int, int>();
+        Queue<Vector2Int> queue = new Queue<Vector2Int>();
+
+        // Initialize: water hexes have distance 0
+        for (int x = 0; x < gridX; x++)
+        {
+            for (int y = 0; y < gridY; y++)
+            {
+                Vector2Int pos = new Vector2Int(x, y);
+                Hex hexComp = gridArray[x][y].GetComponent<Hex>();
+
+                if (hexComp.terrainType == "Water")
+                {
+                    distanceFromWater[pos] = 0;
+                    queue.Enqueue(pos);
+                }
+                else
+                {
+                    distanceFromWater[pos] = int.MaxValue;
+                }
+            }
+        }
+
+        // BFS to calculate distances
+        while (queue.Count > 0)
+        {
+            Vector2Int current = queue.Dequeue();
+            int currentDist = distanceFromWater[current];
+
+            GameObject currentHex = gridArray[current.x][current.y];
+            List<GameObject> neighbors = GetSurroundings(currentHex);
+
+            foreach (GameObject neighbor in neighbors)
+            {
+                Hex neighborComp = neighbor.GetComponent<Hex>();
+                Vector2Int neighborPos = new Vector2Int((int)neighborComp.pos.x, (int)neighborComp.pos.y);
+
+                if (distanceFromWater[neighborPos] > currentDist + 1)
+                {
+                    distanceFromWater[neighborPos] = currentDist + 1;
+                    queue.Enqueue(neighborPos);
+                }
+            }
+        }
+
+        // Convert inland grass hexes to deserts
+        List<(Vector2Int pos, int continent)> desertCandidates = new List<(Vector2Int, int)>();
+
+        for (int x = 0; x < gridX; x++)
+        {
+            for (int y = 0; y < gridY; y++)
+            {
+                Vector2Int pos = new Vector2Int(x, y);
+                GameObject hexObj = gridArray[x][y];
+                Hex hexComp = hexObj.GetComponent<Hex>();
+
+                if (hexComp.terrainType == "Grass" && distanceFromWater[pos] >= minDistanceFromWaterForDesert)
+                {
+                    // Higher chance of desert the further from water
+                    float distanceMultiplier = Mathf.Min((float)distanceFromWater[pos] / minDistanceFromWaterForDesert, 2f);
+                    if (Random.Range(0f, 1f) < desertChance * distanceMultiplier)
+                    {
+                        desertCandidates.Add((pos, hexComp.continent));
+                    }
+                }
+            }
+        }
+
+        // Convert candidates to deserts
+        foreach (var candidate in desertCandidates)
+        {
+            GameObject hexObj = gridArray[candidate.pos.x][candidate.pos.y];
+            Hex hexComp = hexObj.GetComponent<Hex>();
+
+            GameObject newHex = hexComp.ChangeTerrain(DesertTerrain, candidate.continent, -1);
+            gridArray[candidate.pos.x][candidate.pos.y] = newHex;
+
+            // Update continent array - replace old hex with new one
+            if (candidate.continent >= 0 && candidate.continent < continentArray.Count)
+            {
+                continentArray[candidate.continent].Remove(hexObj);
+                continentArray[candidate.continent].Add(newHex);
+            }
+        }
+    }
+
     void SimulateTectonics()
     {
         // Initialize hardness and direction for each continent
@@ -205,8 +354,12 @@ public class GameMode : MonoBehaviour
             continentHardness.Add(Random.Range(0f, 1f));
             continentDirection.Add(Random.Range(0, 6));
         }
-        tectonicsInitialized = true;
-        currentTectonicStep = 0;
+
+        // Run all tectonic movement steps automatically
+        for (int step = 0; step < movementSteps; step++)
+        {
+            MoveContinentsStep();
+        }
     }
 
     Vector2Int GetHexDirectionOffset(int dirIndex, bool evenRow)
@@ -317,7 +470,8 @@ public class GameMode : MonoBehaviour
                 }
             }
 
-            // Find trailing edge and convert to water (with edge softening)
+            // Find trailing edge and convert to water
+            // Only convert hexes that have water directly behind them (true trailing boundary)
             int oppositeDir = GetOppositeDirection(direction);
             foreach (GameObject hex in currentHexes)
             {
@@ -330,15 +484,8 @@ public class GameMode : MonoBehaviour
                 Vector2Int behindPos = pos + offset;
 
                 bool isTrailingEdge = false;
-                bool isAtMapEdge = false;
 
-                // Check if this hex is at the map edge
-                if (pos.x == 0 || pos.x == gridX - 1 || pos.y == 0 || pos.y == gridY - 1)
-                {
-                    isAtMapEdge = true;
-                }
-
-                // Check if behind is outside bounds or not same continent
+                // Check if behind is outside bounds - this is trailing edge
                 if (behindPos.x < 0 || behindPos.x >= gridX || behindPos.y < 0 || behindPos.y >= gridY)
                 {
                     isTrailingEdge = true;
@@ -347,7 +494,9 @@ public class GameMode : MonoBehaviour
                 {
                     GameObject behindHex = gridArray[behindPos.x][behindPos.y];
                     Hex behindComp = behindHex.GetComponent<Hex>();
-                    if (behindComp.terrainType != "Grass" || behindComp.continent != c)
+                    // Only mark as trailing edge if behind is water (true continent boundary)
+                    // This ensures the continent moves as a whole without breaking apart
+                    if (behindComp.terrainType == "Water")
                     {
                         isTrailingEdge = true;
                     }
@@ -355,26 +504,8 @@ public class GameMode : MonoBehaviour
 
                 if (isTrailingEdge)
                 {
-                    // If at map edge, randomly keep some hexes as grass to soften the edge
-                    if (isAtMapEdge && Random.Range(0, 100) < 50)
-                    {
-                        // Don't convert to water - keep as grass to create jagged edge
-                        // Also try to spawn extra grass nearby to fill in the edge
-                        foreach (var neighbor in GetSurroundings(hex))
-                        {
-                            Hex neighborComp = neighbor.GetComponent<Hex>();
-                            if (neighborComp.terrainType == "Water" && Random.Range(0, 100) < 30)
-                            {
-                                Vector2Int neighborPos = new Vector2Int((int)neighborComp.pos.x, (int)neighborComp.pos.y);
-                                changes.Add((neighborPos, c, true, 0));
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // Convert trailing edge to water
-                        changes.Add((pos, c, false, 0));
-                    }
+                    // Convert trailing edge to water
+                    changes.Add((pos, c, false, 0));
                 }
             }
         }
@@ -461,14 +592,6 @@ public class GameMode : MonoBehaviour
     // Update is called once per frame
     void Update()
     {
-        // Advance tectonic simulation with right arrow key
-        if (Input.GetKeyDown(KeyCode.RightArrow) && tectonicsInitialized && currentTectonicStep < movementSteps)
-        {
-            MoveContinentsStep();
-            currentTectonicStep++;
-            Debug.Log($"Tectonic step {currentTectonicStep}/{movementSteps}");
-        }
-
         if(Input.GetKeyDown(KeyCode.Space))
         {
             if (isColored)
